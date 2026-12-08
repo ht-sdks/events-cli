@@ -3,21 +3,39 @@ name: Publish to npm
 on:
   release:
     types: [published]
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        description: Validate packaging and npm OIDC without publishing
+        type: boolean
+        default: true
+      release-tag:
+        description: Proposed release tag (vX.Y.Z)
+        required: true
+        type: string
 
 permissions:
   contents: read
+  id-token: write
 
 jobs:
   publish:
+    environment: Publish
     runs-on: ubuntu-latest
     steps:
+      - name: Require dry-run for manual dispatch
+        if: github.event_name == 'workflow_dispatch' && !inputs.dry-run
+        run: |
+          echo "::error::Enable dry-run for manual dispatch. Publish a GitHub Release to publish to npm."
+          exit 1
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6.0.10
 
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
-          node-version: '20'
+          node-version: '24'
           cache: pnpm
           registry-url: https://registry.npmjs.org
 
@@ -26,7 +44,7 @@ jobs:
       - name: Parse version
         id: parse_version
         env:
-          TAG: ${{ github.event.release.tag_name }}
+          TAG: ${{ inputs.release-tag || github.event.release.tag_name }}
         run: |
           VERSION="${TAG#v}"
           if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
@@ -36,11 +54,22 @@ jobs:
           echo "VERSION=$VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Set version
-        run: npm version ${{ steps.parse_version.outputs.VERSION }} --allow-same-version --no-commit-hooks --no-git-tag-version
+        env:
+          VERSION: ${{ steps.parse_version.outputs.VERSION }}
+        run: npm version "$VERSION" --allow-same-version --no-commit-hooks --no-git-tag-version
 
       - run: pnpm run build
 
       - name: Publish
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        if: github.event_name == 'release'
         run: npm publish --access=public
+
+      - name: Dry-run npm publish
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          set -o pipefail
+          npm publish --access=public --dry-run --loglevel=verbose 2>&1 | tee "$RUNNER_TEMP/npm-publish-dry-run.log"
+          if ! grep -qF 'oidc Successfully retrieved and set token' "$RUNNER_TEMP/npm-publish-dry-run.log"; then
+            echo "::error::npm did not confirm a successful OIDC token exchange."
+            exit 1
+          fi
